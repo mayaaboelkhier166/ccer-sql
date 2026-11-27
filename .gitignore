@@ -1,0 +1,78 @@
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Cache
+.ccer_cache/
+*.pkl
+*.cache
+
+# Large cache files
+ccer_contexts.jsonl
+
+# Debug scripts
+debug_*.py
+
+# Test files
+test.py
+test_baseline_sample.py
+test_results_*.json
+
+# Temp files
+temp_*.json
+
+# Large files (databases)
+*.sqlite
+*.db
+
+# External libraries (for visualizations - can be fetched)
+lib/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# Jupyter
+.ipynb_checkpoints/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Sensitive
+.env
+*.key
+
+# Logs
+*.log
+pipeline_log_*.txt
+
+pipeline_visualizations/
+
+test_results.json
+tested_questions.json
+batch_results_*.json
+
+full_eval_*.json*
+
+
+test_*.py
+
+benchmark_*.py
+
+analyze_recall.py
+retrieval_benchmark_results.json
+
+
+/ccer_visualizations
+
+coords.txt
+generate_coords.py
+
+trials.txt
+run_replace.py
+update_test_size.py

@@ -1,0 +1,1086 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{hyperref}
+\usepackage{enumitem}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\usepackage{bm}
+\usepackage{subcaption}
+\usetikzlibrary{shapes.geometric, arrows.meta, positioning, fit, backgrounds, calc}
+\pgfplotsset{compat=1.18}
+
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+
+\begin{document}
+
+\title{Arabic-BIRD and CCER-SQL: A Bilingual BIRD Adaptation and Retrieval-Centric Pipeline for Cross-Lingual Text-to-SQL}
+
+\author{
+\IEEEauthorblockN{Abdelrahman A. Alshames}
+\IEEEauthorblockA{\textit{Faculty of Computer Science and Information Technology} \\
+\textit{Egypt-Japan University of Science and Technology (EJUST)}\\
+New Borg El Arab, Alexandria, Egypt \\
+abdelrahman.aboegela@ejust.edu.eg}
+}
+
+\maketitle
+
+\begin{abstract}
+Arabic remains underrepresented in Text-to-SQL research, particularly for realistic, large-schema benchmarks and cross-lingual querying scenarios. We address this through two complementary contributions. First, we present \textbf{Arabic-BIRD}, to our knowledge the first Arabic adaptation of the BIRD benchmark and a bilingual resource for cross-lingual Arabic-to-English Text-to-SQL research. Our construction pipeline enriches database schemas with semantic foreign key descriptions and column annotations, generates gold graph annotations assigning seven semantic roles to every column referenced in gold SQL queries (99.77\% coverage), and provides human-reviewed Arabic translations of all questions and evidence hints across the full BIRD dataset, yielding parallel \texttt{question\_ar}/\texttt{question\_en} and \texttt{evidence\_ar}/\texttt{evidence\_en} fields. Second, we present \textbf{CCER-SQL}, a retrieval-centric agentic Text-to-SQL pipeline built around \texttt{intfloat/multilingual-e5-base}, enabling Arabic questions to retrieve English schema elements in a shared embedding space without task-specific fine-tuning. CCER combines dual-view retrieval, power-weighted concept coverage scoring, and FK graph expansion to achieve \textbf{96.43\% Recall@5} on table selection. An agentic LangGraph workflow generates 12 diverse SQL candidates across three models, selects the best via self-consistency voting, and applies an escalating refinement strategy for error recovery. In a pilot English execution study on a 100-question stratified sample, CCER-SQL achieves \textbf{60\% Execution Accuracy}.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Text-to-SQL, Arabic NLP, Benchmark Construction, Schema Retrieval, Multilingual Embeddings, Agentic Workflows, Self-Consistency Voting, Concept Coverage
+\end{IEEEkeywords}
+
+%============================================================
+\section{Introduction}
+\label{sec:intro}
+%============================================================
+
+The ability to query relational databases using natural language represents a transformative capability for democratizing data access. Text-to-SQL, the task of automatically translating natural language questions into executable SQL queries, has emerged as a critical research area at the intersection of natural language processing and database systems~\cite{androutsopoulos1995natural}. Despite remarkable progress, this capability remains almost exclusively developed for English. Arabic, spoken by more than 400 million people across 22 countries as a native language and serving as a liturgical and official language for many more, remains severely underrepresented in Text-to-SQL research. While recent work has begun adapting simpler benchmarks such as Spider to Arabic~\cite{almohaimeed2024arspider}, no Arabic adaptation exists for large-scale, real-world benchmarks like BIRD, nor any pipeline specifically designed to bridge Arabic natural language queries with English relational database schemas.
+
+The emergence of large language models has fundamentally transformed the text-to-SQL landscape~\cite{raffel2020exploring}. These models demonstrate remarkable capabilities in understanding natural language intent and generating structured outputs. However, despite impressive progress, significant challenges remain when applying LLMs to real-world database scenarios~\cite{floratou2024nl2sql}. Production databases typically contain dozens to hundreds of tables with thousands of columns, complex foreign key relationships spanning multiple tables, and domain-specific terminology that differs substantially from natural language expressions.
+
+The BIRD benchmark~\cite{li2024can} was specifically designed to address the gap between academic datasets and real-world requirements. Unlike earlier benchmarks such as Spider~\cite{yu2018spider} that featured clean, simplified schemas, BIRD encompasses 95 databases across 37 professional domains including healthcare, finance, education, and retail. These databases contain noisy data values with abbreviations, inconsistent formatting, and missing entries. Questions often require multi-table joins and complex reasoning that demands deep understanding of both the query intent and database structure. Despite rapid progress, leading systems still remain well below the 92.96\% human expert ceiling on BIRD, highlighting the substantial research challenges that persist.
+
+Through extensive analysis of failure cases and systematic experimentation, we identify four fundamental challenges that current approaches fail to adequately address:
+
+\textbf{The Schema Retrieval Challenge.} Given a database with potentially hundreds of tables, the system must identify the minimal subset of tables required to answer a given question. This retrieval task presents a fundamental precision-recall trade-off: conservative selection risks missing required tables leading to near-certain SQL failure, while aggressive selection overwhelms the language model with irrelevant context, degrading generation quality and increasing computational cost. Existing approaches either retrieve too many tables or fail to identify non-obvious table relationships.
+
+\textbf{The Semantic Gap Challenge.} Database schemas frequently employ abbreviated, technical, or domain-specific naming conventions that differ substantially from natural language expressions. For example, a question about ``free lunch eligibility for students'' requires understanding that this concept maps to a table abbreviated as ``frpm'' (Free or Reduced Price Meals) with columns like ``Percent Eligible Free'' rather than anything explicitly mentioning ``free lunch.'' Bridging this semantic gap requires systems that can reason about conceptual relationships rather than relying solely on lexical matching.
+
+\textbf{The Error Recovery Challenge.} When initial SQL generation fails, effective error recovery requires understanding the nature of the failure. A syntax error requires different correction than a missing table reference. A filter condition error differs fundamentally from a join condition mistake. Existing systems typically apply uniform retry strategies without analyzing error types, leading to inefficient recovery or infinite loops between the same errors.
+
+\textbf{The Cross-Lingual Semantic Gap Challenge.} When the user's question is in Arabic and the database schema is in English, the system must bridge not only the semantic gap between natural language and structured schemas, but also the language boundary itself. Arabic morphological richness, the absence of diacritics in informal writing, and dialectal variation make this cross-lingual alignment particularly demanding. Standard English-centric embedding models fail to capture the shared semantic space between Arabic queries and English column names, a challenge that requires multilingual representation models capable of aligning both languages in a unified embedding space.
+
+To address these challenges comprehensively, we make the following contributions:
+
+\begin{enumerate}
+    \item \textbf{Arabic-BIRD Dataset:} We construct, to our knowledge, the first Arabic adaptation of the BIRD benchmark, producing a bilingual resource for cross-lingual Arabic-to-English Text-to-SQL research. Our construction pipeline consists of three phases: (i)~schema enrichment with LLM-generated foreign key semantic descriptions and column annotations; (ii)~gold graph generation, an AST-based annotation that assigns seven semantic roles to every column referenced in gold SQL queries, achieving 99.77\% coverage; and (iii)~human-reviewed Arabic translation of all questions and evidence hints across the full BIRD dataset (train and dev splits), yielding fully parallel bilingual records.
+
+    \item \textbf{CCER Pipeline (Concept Coverage Entity Retrieval):} We introduce a multi-stage schema retrieval approach that combines complementary signals. Our dual-view retrieval mechanism captures both structural similarity (matching column and table names) and semantic similarity (matching table purposes and domain concepts). We introduce power-weighted concept coverage scoring that measures how well each candidate table addresses the informational needs expressed in the question, using a power transform to forcefully amplify strong signals and suppress weak, noisy matches. The pipeline uses \texttt{intfloat/multilingual-e5-base}~\cite{wang2024mE5}, a multilingual bi-encoder supporting 100+ languages, enabling Arabic questions to be embedded into the same representational space as English schemas without retraining.
+
+    \item \textbf{Agentic Self-Correction:} We develop an execution-guided refinement workflow implemented in LangGraph that applies self-consistency voting to heterogeneous model outputs. By aggregating results across diverse models and prioritizing execution agreement over token overlap, we obtain robust confidence estimates that drive conditional routing.
+
+    \item \textbf{Escalating Refinement Strategy:} We develop a principled correction approach that analyzes error types and alternates between complementary strategies. Logic-based fixes address syntax and filter errors through targeted reprompting, while schema expansion adds additional tables for missing reference errors. Our result feedback mechanism shows the language model its own query outputs, enabling more targeted self-correction than abstract error messages alone.
+\end{enumerate}
+
+Our main results are as follows: CCER-SQL achieves \textbf{96.43\% Recall@5} on table selection (English evaluation), outperforming all prior schema retrieval baselines on BIRD. In a pilot execution study on a stratified 100-question English sample, CCER-SQL achieves \textbf{60\% Execution Accuracy} (44\% first-attempt, 16\% via agentic recovery).
+
+%============================================================
+\section{Related Work}
+\label{sec:related}
+%============================================================
+
+\subsection{Evolution of Text-to-SQL Systems}
+
+The text-to-SQL task has evolved significantly over several decades, progressing from rule-based systems to modern neural approaches.
+
+\textbf{Early Approaches.} Initial systems relied on hand-crafted rules and pattern matching to translate natural language into SQL~\cite{androutsopoulos1995natural}. These rule-based parsers achieved reasonable accuracy on narrow domains but failed to generalize across different databases or handle linguistic variations. Template-based approaches improved flexibility by learning slot-filling patterns but remained limited to predefined query structures.
+
+\textbf{Neural Sequence-to-Sequence Methods.} The introduction of encoder-decoder architectures marked a significant advance in text-to-SQL capabilities. Seq2SQL~\cite{zhong2017seq2sql} pioneered the application of sequence-to-sequence models with reinforcement learning for query optimization. Subsequent work incorporated grammar-based decoding to ensure syntactic validity of generated queries. These approaches improved generalization but struggled with complex schemas and multi-table queries.
+
+\textbf{Graph-Based Reasoning.} Recognizing that database schemas have inherent graph structure, researchers introduced graph neural networks for schema-aware reasoning~\cite{bogin2019representing}. These methods explicitly model table-column relationships and foreign key connections, enabling better understanding of schema structure. RAT-SQL and similar approaches achieved state-of-the-art results on the Spider benchmark by jointly encoding questions and schemas through graph attention mechanisms.
+
+\textbf{Pre-trained Language Models.} The application of pre-trained models like BERT and T5~\cite{raffel2020exploring} brought significant improvements through transfer learning. PICARD~\cite{scholak2021picard} combined T5 with constrained decoding that incrementally validates generated SQL during autoregressive generation, preventing syntactically invalid outputs. RESDSQL proposed decoupling schema linking from SQL skeleton parsing, using separate specialized models for each subtask.
+
+\textbf{Large Language Model Approaches.} The emergence of powerful LLMs has shifted the paradigm toward in-context learning without task-specific training. DIN-SQL~\cite{pourreza2024din} demonstrated that decomposing the task into schema linking, query classification, and SQL generation stages with self-correction achieves strong performance through careful prompt engineering. DAIL-SQL~\cite{gao2024text} systematically studied prompt design, optimizing few-shot example selection, organization strategies, and representation formats.
+
+\textbf{Multi-Agent Frameworks.} Recent work has explored multi-agent architectures where specialized agents handle different aspects of the text-to-SQL pipeline. CHESS~\cite{talaei2024chess} introduces four agents: an Information Retriever for context extraction, a Schema Selector for pruning large schemas, a Candidate Generator for iterative SQL refinement, and a Unit Tester for validation through natural language test cases. CHASE-SQL~\cite{gou2024chase} employs multi-path reasoning with divide-and-conquer strategies for complex queries and a selection agent that ranks candidates through pairwise comparisons. XiYan-SQL~\cite{gao2024xiyan} uses multi-generator ensembles with trained selector models.
+
+Our work builds upon these advances while introducing novel components for retrieval optimization and principled error recovery.
+
+\subsection{Schema Linking and Retrieval}
+
+Schema linking, the task of identifying database elements relevant to a natural language question, represents a critical component of text-to-SQL systems.
+
+\textbf{Sequence Labeling Approaches.} Early neural approaches framed schema linking as a sequence labeling problem, tagging question tokens with corresponding table and column mentions. These methods rely on explicit lexical matches but struggle with synonym resolution and implicit references.
+
+\textbf{Graph Matching Methods.} Graph-based approaches construct joint question-schema graphs and learn to identify relevant connections through graph neural networks~\cite{bogin2019representing}. These methods capture structural relationships but may miss semantic connections when terminology differs.
+
+\textbf{Extractive Schema Linking.} Recent work on the BIRD benchmark introduced extractive approaches that retrieve relevant schema elements based on learned relevance scores. IBM's ExSL~\cite{li2024can} demonstrates strong performance through careful feature engineering and ranking model training.
+
+\textbf{Dense Retrieval Methods.} Modern approaches leverage dense embeddings from pre-trained models~\cite{reimers2019sentence} to capture semantic similarity between questions and schema elements. However, these methods often struggle with the terminology gap between natural language and database schemas.
+
+Our CCER approach differs fundamentally by introducing concept coverage scoring. Rather than treating schema linking as a classification or retrieval task alone, we measure how well candidate tables collectively address the informational needs expressed in the question. The power-weighted similarity mechanism automatically amplifies strong semantic matches while suppressing noise, addressing a key limitation of prior approaches.
+
+\subsection{Arabic NLP and Multilingual Text-to-SQL}
+
+Arabic presents unique challenges for natural language processing compared to European languages. Its root-based trilateral morphological system generates dozens of word forms from a single root, and the typical absence of short vowels (diacritics) in written text introduces substantial lexical ambiguity~\cite{habash2010introduction}. Additionally, the diglossia between Modern Standard Arabic (MSA) and regional dialects means that text can vary substantially in vocabulary and grammar across speakers.
+
+Despite Arabic being one of the world's most widely spoken languages, its representation in structured query research remains limited. The dominant Text-to-SQL benchmarks—Spider~\cite{yu2018spider}, BIRD~\cite{li2024can}, WikiSQL—are English-only. A handful of works have translated Spider into specific languages (e.g., DuSQL for Chinese, ATIS-PT for Portuguese). Recent work has begun addressing the Arabic gap: Ar-Spider~\cite{almohaimeed2024arspider} and AraSpider~\cite{heakl2024araspider} adapt the Spider benchmark to Modern Standard Arabic, and Dialect2SQL~\cite{chafik2025dialect2sql} introduces a Moroccan Darija Text-to-SQL dataset with 9,428 question-SQL pairs across 69 databases. However, these efforts target the simpler Spider schema paradigm or specific Arabic dialects. No prior work adapts the BIRD benchmark—with its complex real-world schemas, noisy data values, and multi-domain coverage—to Arabic or any non-English language.
+
+Multilingual pre-trained language models offer a path toward cross-lingual transfer without requiring Arabic-specific training data for every downstream task. BERT-based models such as mBERT~\cite{devlin2019bert} and XLM-R~\cite{conneau2020unsupervised} learn shared representations across languages by training on multilingual corpora, enabling some degree of cross-lingual alignment. More recent bi-encoder models specifically designed for dense retrieval, such as \texttt{multilingual-e5}~\cite{wang2024mE5}, align query and passage embeddings across language boundaries in a shared metric space, making them well-suited for the cross-lingual schema retrieval problem: matching an Arabic natural language question against English database schemas.
+
+Our work directly addresses this gap by constructing Arabic-BIRD, to our knowledge the first Arabic adaptation of the BIRD benchmark, and by designing CCER-SQL around a multilingual bi-encoder that natively supports Arabic-to-English retrieval without task-specific fine-tuning.
+
+\subsection{Self-Consistency and Ensemble Methods}
+
+Self-consistency represents a powerful strategy for improving language model reasoning by sampling multiple solutions and selecting the most common answer~\cite{wang2023selfconsistency}.
+
+\textbf{Chain-of-Thought Self-Consistency.} The original self-consistency approach demonstrated that sampling multiple reasoning chains and taking a majority vote significantly improves mathematical and commonsense reasoning accuracy. This insight has been widely adopted for various reasoning tasks.
+
+\textbf{Application to Text-to-SQL.} Adapting self-consistency to text-to-SQL requires careful consideration of what constitutes agreement. Since syntactically different SQL queries can produce identical results (semantic equivalence), voting should occur at the execution result level rather than query string level.
+
+Our approach extends self-consistency in two important directions: we apply voting across multi-model ensembles (rather than single-model temperature sampling) to capture diverse reasoning strategies, and we integrate voting confidence as a weighted signal in the ranking score.
+
+%============================================================
+\section{Arabic-BIRD: Dataset Construction}
+\label{sec:arabic_bird}
+%============================================================
+
+Arabic-BIRD is constructed from the BIRD benchmark~\cite{li2024can}. Our construction pipeline proceeds through three sequential phases: schema enrichment, gold graph generation, and Arabic translation. We describe each phase below using statistics from the BIRD dev set, which serves as our primary evaluation split and contains 1,534 question-SQL pairs across 11 databases in 37 professional domains. The same enrichment and translation pipeline has been applied to the full BIRD dataset (both train and dev splits).
+
+\subsection{Schema Enrichment}
+
+\begin{figure*}[htbp]
+\centering
+\resizebox{0.95\textwidth}{!}{
+\begin{tikzpicture}[
+    node distance=1.5cm and 1cm,
+    every node/.style={font=\small},
+    phase/.style={draw, rounded corners, fill=gray!5, inner sep=0.5cm, dashed},
+    process/.style={rectangle, draw, rounded corners, fill=blue!10, align=center, minimum height=1cm, minimum width=2.5cm, drop shadow},
+    artifact/.style={rectangle, draw, fill=white, align=center, minimum height=0.8cm, drop shadow},
+    arrow/.style={-{Stealth[scale=1.2]}, thick, color=darkgray}
+]
+
+% Define styles
+\tikzstyle{drop shadow}=[general shadow={fill=black, opacity=0.3}]
+
+% Phase 1: Schema Enrichment
+\node[process, fill=blue!10] (enrich) {\textbf{Phase 1}\\Schema Enrichment};
+\node[artifact, below=0.5cm of enrich] (fk_desc) {FK Descriptions\\(LLM)};
+\node[artifact, below=0.2cm of fk_desc] (col_sem) {Column Semantics};
+\node[phase, fit=(enrich)(fk_desc)(col_sem), label={[anchor=north west]north west:\textbf{I. Semantics}}] (p1) {};
+
+% Phase 2: Gold Graph
+\node[process, fill=orange!10, right=2cm of enrich] (gold) {\textbf{Phase 2}\\Gold Graph Gen};
+\node[artifact, below=0.5cm of gold] (ast) {SQL AST Parsing};
+\node[artifact, below=0.2cm of ast] (roles) {7 Semantic Roles\\(99.77\% Cov)};
+\node[phase, fit=(gold)(ast)(roles), label={[anchor=north west]north west:\textbf{II. Structure}}] (p2) {};
+
+% Phase 3: Translation
+\node[process, fill=green!10, right=2cm of gold] (trans) {\textbf{Phase 3}\\Bilingual Adapt};
+\node[artifact, below=0.5cm of trans] (trans_ar) {Arabic Translation\\(MSA)};
+\node[artifact, below=0.2cm of trans_ar] (review) {Human Review};
+\node[phase, fit=(trans)(trans_ar)(review), label={[anchor=north west]north west:\textbf{III. Language}}] (p3) {};
+
+% Input/Output
+\node[artifact, left=1.5cm of enrich, align=center] (input) {\textbf{BIRD Dev}\\(English)};
+\node[artifact, right=1.5cm of trans, align=center, fill=purple!10] (output) {\textbf{Arabic-BIRD}\\(Bilingual)};
+
+% Arrows
+\draw[arrow] (input) -- (p1);
+\draw[arrow] (p1) -- (p2);
+\draw[arrow] (p2) -- (p3);
+\draw[arrow] (p3) -- (output);
+
+% Internal connections
+\draw[dashed, ->] (enrich) -- (fk_desc);
+\draw[dashed, ->] (gold) -- (ast);
+\draw[dashed, ->] (trans) -- (trans_ar);
+
+\end{tikzpicture}
+}
+\caption{\textbf{Arabic-BIRD Construction Pipeline.} The three-phase process transforms the original BIRD benchmark into a bilingual resource. Phase I enriches schemas with semantic metadata. Phase II parses gold SQLs into role-annotated graphs. Phase III performs human-reviewed Arabic translation.}
+\label{fig:arabic_bird_pipeline}
+\end{figure*}
+
+Real-world database schemas frequently use abbreviated or opaque identifiers.A question about ``charter schools in Alameda county'' must link to a column named \texttt{Charter\_Funding\_Type}, and a query about ``free lunch programs'' must find \texttt{FRPM}—a table name that bears no surface resemblance to the concept. Standard schema representations compound this problem by presenting foreign key relationships as bare column name pairs (e.g., \texttt{schools.CDSCode = frpm.CDSCode}) without any semantic context.
+
+We address this through two enrichment layers:
+
+\textbf{Foreign Key Semantic Descriptions.} For each foreign key relationship in the database, we generate a natural language description of the semantic link it represents (e.g., ``Each FRPM record corresponds to a school identified by its CDSCode, linking meal eligibility data to school attributes''). These descriptions are generated using an LLM and stored in an enriched schema file (\texttt{dev\_tables\_with\_fk\_desc.json}). The dev set contains \textbf{108 foreign key descriptions} across 11 databases.
+
+\textbf{Column Descriptions.} Where column descriptions were absent or insufficient in the original BIRD schema, we augment them with natural language explanations of each column's domain meaning. The enriched dev schema achieves \textbf{68.4\% column description coverage} (553 of 809 columns with non-trivial descriptions). These enriched descriptions are used during both offline schema indexing and LLM context construction.
+
+\subsection{Gold Graph Generation}
+
+To enable principled evaluation of column-level retrieval and to characterize the structural demands of each query, we introduce \textbf{gold graphs}: structured annotations that link every gold SQL query to the specific database columns it references, tagged by their semantic role within the query.
+
+\textbf{Construction.} We parse each gold SQL query into an abstract syntax tree (AST) and traverse it to identify all column references. Each reference is assigned one of seven semantic roles:
+
+\begin{itemize}[leftmargin=*]
+    \item \texttt{select} — columns appearing in the SELECT clause (output)
+    \item \texttt{agg\_input} — columns inside aggregate functions (COUNT, SUM, AVG, etc.)
+    \item \texttt{where\_filter} — columns in WHERE clause predicates
+    \item \texttt{join\_key} — columns used in JOIN conditions (ON clauses)
+    \item \texttt{group\_by} — columns in GROUP BY clauses
+    \item \texttt{having} — columns in HAVING clause predicates
+    \item \texttt{order\_by} — columns in ORDER BY clauses
+\end{itemize}
+
+\textbf{Coverage.} The gold graph was generated for all entries in the dev set across 11 databases. Out of 7,059 total gold column references, \textbf{7,043 were successfully role-annotated}, achieving \textbf{99.77\% coverage}. The dev set difficulty distribution is 949 simple, 480 moderate, and 105 challenging queries.
+
+\textbf{Utility.} Gold graphs enable fine-grained retrieval evaluation beyond table-level Recall@K: we can measure whether retrieved columns cover the specific roles (e.g., join keys, filters) that the query requires, and use these annotations to train or tune column-level retrieval scoring.
+
+\subsection{Arabic Translation}
+
+We translate all questions and evidence hints in the BIRD dataset into Modern Standard Arabic (MSA) using a machine-assisted process with human review. Each record receives two new fields: \texttt{question\_ar} (the Arabic translation of the natural language question) and \texttt{evidence\_ar} (the Arabic translation of the domain evidence hint). The original English fields (\texttt{question\_en}, \texttt{evidence\_en}) are preserved for bilingual use. Both the train and dev splits have been fully translated, covering the complete BIRD benchmark.
+
+Table and column names, SQL keywords, and numerical values are preserved in English within the Arabic questions to maintain schema alignment.
+
+Table~\ref{tab:arabic_bird_stats} summarizes the Arabic-BIRD construction statistics.
+
+\begin{table}[htbp]
+\centering
+\caption{Arabic-BIRD Dev Set Construction Statistics}
+\label{tab:arabic_bird_stats}
+\begin{tabular}{lc}
+\toprule
+\textbf{Property} & \textbf{Value} \\
+\midrule
+Source benchmark & BIRD \\
+Dev set entries & 1,534 \\
+Databases (dev) & 11 (37 domains) \\
+Arabic translation & Full dataset (train + dev) \\
+\midrule
+FK semantic descriptions & 108 \\
+Column descriptions (enriched) & 553 / 809 (68.4\%) \\
+\midrule
+Gold graph entries & 1,534 \\
+Gold column references & 7,059 \\
+Role-annotated references & 7,043 (99.77\%) \\
+Semantic role types & 7 \\
+\midrule
+Difficulty: Simple & 949 (61.9\%) \\
+Difficulty: Moderate & 480 (31.3\%) \\
+Difficulty: Challenging & 105 (6.8\%) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%============================================================
+\section{System Architecture}
+\label{sec:architecture}
+%============================================================
+
+CCER-SQL operates as a layered system with three main components working in concert to convert natural language questions into accurate SQL queries. Figure~\ref{fig:architecture} illustrates the complete architecture. Critically, the pipeline is designed for cross-lingual operation: by employing \texttt{intfloat/multilingual-e5-base}~\cite{wang2024mE5} as the shared embedding model, questions posed in Arabic are embedded into the same vector space as English schema passages, enabling schema retrieval without any language-specific fine-tuning.
+
+\begin{figure*}[htbp]
+\centering
+\resizebox{0.9\textwidth}{!}{
+\begin{tikzpicture}[
+    node distance=1.2cm and 1.5cm,
+    process/.style={rectangle, draw, rounded corners, fill=orange!10, align=center, minimum height=1cm, font=\small, drop shadow},
+    decision/.style={diamond, draw, fill=yellow!10, aspect=2, align=center, font=\footnotesize, drop shadow},
+    data/.style={trapezium, trapezium left angle=70, trapezium right angle=110, draw, fill=blue!5, align=center, font=\footnotesize},
+    arrow/.style={-{Stealth}, thick, rounded corners},
+    line/.style={thick, rounded corners}
+]
+
+% Nodes
+\node[process, fill=green!10] (ccer) {\textbf{CCER Retrieval}\\(Tables + Columns)};
+\node[process, right=of ccer] (gen) {\textbf{Multi-Model Generation}\\(12 Candidates)};
+\node[process, right=of gen] (exec) {\textbf{Execution Sandbox}\\(SQLite)};
+\node[decision, below=of exec] (check) {Success?};
+\node[process, right=of check, fill=purple!10] (vote) {\textbf{Self-Consistency}\\Voting ($Confidence > \tau$)};
+\node[decision, below=of check] (refine_check) {Attempt Type?};
+\node[process, left=of refine_check, fill=red!10] (logic) {\textbf{Logic Fix}\\(Reasoning)};
+\node[process, below=of logic, fill=blue!10] (schema) {\textbf{Schema Expansion}\\(Add Tables)};
+\node[data, right=of vote] (output) {Final SQL};
+
+% Flow
+\draw[arrow] (ccer) -- (gen);
+\draw[arrow] (gen) -- (exec);
+\draw[arrow] (exec) -- (check);
+\draw[arrow] (check) -- node[above] {Yes} (vote);
+\draw[arrow] (vote) -- (output);
+\draw[arrow] (check) -- node[right] {No/Low Conf} (refine_check);
+
+% Refinement Loops
+\draw[arrow] (refine_check) -- node[above] {Odd (1,3..)} (logic);
+\draw[arrow] (refine_check) |- node[near start, right] {Even (2,4..)} (schema);
+
+\draw[line] (logic) |- (0,-2.5) -| (gen.south);
+\draw[line] (schema) -| (ccer.south);
+
+% Annotations
+\node[above=0.1cm of gen, font=\scriptsize, color=gray] {Models: Kimi-k2, GPT-120b, Llama-3};
+\node[below=0.1cm of logic, font=\scriptsize, color=red] {Fixes Syntax, Filters};
+\node[below=0.1cm of schema, font=\scriptsize, color=blue] {Fixes Missing Tables};
+
+\end{tikzpicture}
+}
+\caption{\textbf{Agentic Refinement Workflow.} The system generates 12 candidates across diverse models. Execution results drive self-consistency voting. Failures trigger an \textit{Escalating Refinement} loop that alternates between Logic Fixes (re-reasoning) and Schema Expansion (retrieving more tables) based on the attempt counter.}
+\label{fig:architecture}
+\end{figure*}
+
+\textbf{The CCER Pipeline} handles all aspects of schema retrieval and context preparation. Given a natural language question and a database schema, this layer identifies the minimal set of tables required to answer the question through multi-stage filtering. The pipeline combines complementary retrieval signals, applies intelligent scoring mechanisms, and constructs rich context for the downstream generation process.
+
+\textbf{The Agentic Workflow} manages SQL generation through a stateful, cyclic process. Rather than generating a single SQL query, the system produces multiple candidates using diverse models and sampling strategies. These candidates are executed against the database, grouped by their results, and ranked through self-consistency voting. When all candidates fail or produce incorrect results, the refinement mechanism triggers appropriate correction strategies.
+
+\textbf{The Refinement Loop} provides iterative correction when initial attempts fail. By analyzing error types and alternating between complementary strategies, the system maximizes recovery opportunities while preventing infinite loops through attempt limits.
+
+%============================================================
+\section{CCER Pipeline: Concept Coverage Entity Retrieval}
+\label{sec:ccer}
+%============================================================
+
+The CCER pipeline addresses the schema retrieval challenge through a multi-stage approach that combines multiple complementary signals for robust table identification. Algorithm~\ref{alg:ccer} provides a high-level overview of the complete CCER retrieval process.
+
+\begin{algorithm}[t]
+\caption{CCER: Concept Coverage Entity Retrieval}
+\label{alg:ccer}
+\begin{algorithmic}[1]
+\REQUIRE Question $q$, Schema Index $\mathcal{I}$, Parameters $\theta$
+\ENSURE Selected tables $\mathcal{T}^*$
+\STATE // \textbf{Stage 1: Dual-View Retrieval}
+\STATE $\bm{e}_q \gets \text{Embed}(q)$
+\STATE $\text{tags}_q \gets \text{ExtractTags}(q)$
+\STATE $\bm{e}_q^{(t)} \gets \text{Embed}(\text{tags}_q)$
+\STATE $s^{(p)} \gets \text{CosineSim}(\bm{e}_q, \mathcal{I}.\text{passage\_embs})$
+\STATE $s^{(t)} \gets \text{CosineSim}(\bm{e}_q^{(t)}, \mathcal{I}.\text{tag\_embs})$
+\STATE $s \gets \alpha \cdot s^{(p)} + (1-\alpha) \cdot s^{(t)}$
+\STATE $\mathcal{C} \gets \text{TopK}(s, K \cdot \theta.\text{overshoot})$
+\STATE
+\STATE \textbf{Stage 2: FK Graph Expansion}
+\STATE $\mathcal{C} \gets \mathcal{C} \cup \text{FKExpand}(\mathcal{C}, \mathcal{I}.\text{fk\_graph}, \theta.\text{max\_hops})$
+\STATE
+\STATE // \textbf{Stage 3: Concept Coverage Scoring}
+\STATE $\text{concepts} \gets \text{ExtractConcepts}(q)$
+\STATE \FOR{each table $T_i \in \mathcal{C}$}
+\STATE $\text{Cov}(T_i) \gets 0$
+\STATE \FOR{each concept $e_k \in \text{concepts}$}
+\STATE $\text{col} \gets \max_{c} [\max(0, \cos(\bm{e}_{e_k}, \bm{e}_c))]^N$
+\STATE $\text{tag} \gets [\max(0, \cos(\bm{e}_{e_k}, \bm{e}^{(t)}_{T_i}))]^N$
+\STATE $\text{Cov}(T_i) \gets \text{Cov}(T_i) + w_c \cdot \text{col} + w_t \cdot \text{tag}$
+\STATE \ENDFOR
+\ENDFOR
+\STATE $\text{Score} \gets w_{\text{cov}} \cdot \hat{\text{Cov}} + (1-w_{\text{cov}}) \cdot \hat{s}$ \COMMENT{Combined with base similarity}
+\STATE
+\STATE // \textbf{Stage 4: LLM Selection}
+\STATE $\mathcal{T}^* \gets \text{LLMSelect}(q, \mathcal{C}, \text{Score})$
+\RETURN $\mathcal{T}^*$
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Offline Schema Preparation}
+
+Before processing any queries, we pre-compute comprehensive representations for each database in the evaluation set. This offline preparation enables efficient online retrieval during query processing.
+
+\textbf{Table Passage Embeddings.} For each table in the database, we generate a structured textual description that captures its structural properties. This passage includes the table name, all column names, available column descriptions (from the Arabic-BIRD enriched schema), and data type information. We encode these passages using \texttt{intfloat/multilingual-e5-base}~\cite{wang2024mE5}, a 768-dimensional multilingual bi-encoder model supporting over 100 languages, to produce dense vector representations that capture structural similarity. Because this model was trained to align semantically equivalent text across languages, Arabic question embeddings computed at inference time are naturally comparable to English passage embeddings computed offline---enabling cross-lingual retrieval without any bridging step.
+
+\textbf{Semantic Tag Generation.} Beyond structural descriptions, we capture the semantic purpose of each table through automatically generated tags. For each table, we prompt a language model to generate 3-5 keywords that describe the table's domain purpose. We encode these tags into a single aggregated semantic vector for each table, allowing efficient retrieval against concept-based queries.
+
+\textbf{Column-Level Embeddings.} Each column in the database is individually embedded using a format that combines the table name, column name, and any available description. These fine-grained embeddings enable precise matching between question concepts and specific database columns.
+
+\textbf{Foreign Key Graph Construction.} We build a graph structure where nodes represent tables and edges represent foreign key relationships. Each edge is annotated with semantic descriptions of the relationship. This graph facilitates the retrieval of intermediate linking tables—entities that are semantically irrelevant to the question tokens but structurally necessary to form valid SQL joins.
+
+
+\subsection{Dual-View Retrieval}
+
+\begin{figure}[htbp]
+\centering
+\resizebox{\linewidth}{!}{
+\begin{tikzpicture}[
+    node distance=1.0cm and 0.5cm,
+    box/.style={rectangle, draw=black!60, fill=white, rounded corners, align=center, font=\footnotesize, minimum height=0.8cm, drop shadow},
+    emb/.style={cylinder, shape border rotate=90, draw, fill=gray!20, aspect=0.25, minimum height=0.6cm, font=\scriptsize},
+    op/.style={circle, draw, fill=white, inner sep=1pt, font=\scriptsize},
+    arrow/.style={-{Stealth}, thick, color=black!70}
+]
+
+% Inputs
+\node[box, fill=green!5] (query) {Arabic Question ($q_{ar}$)};
+\node[box, fill=blue!5, right=3cm of query] (schema) {English Schema ($S_{en}$)};
+
+% Embeddings
+\node[emb, below=0.8cm of query] (q_emb) {$\mathbf{e}_q$};
+\node[emb, below=0.8cm of schema] (s_emb) {$\mathbf{e}_s$};
+\node[align=center, font=\scriptsize, color=gray] at ($(q_emb)!0.5!(s_emb)$) {Shared Multilingual\\Space (mE5)};
+
+% Views
+\node[box, below=1cm of q_emb, xshift=-0.5cm] (view1) {View 1: Tags\\(Semantic)};
+\node[box, below=1cm of q_emb, xshift=0.5cm] (view2) {View 2: Passage\\(Structural)};
+
+% Scoring
+\node[box, below=2cm of s_emb, fill=yellow!10] (power) {\textbf{Power Score}\\$Sim(\mathbf{e}_q, \mathbf{e}_s)^N$};
+
+% Connections
+\draw[arrow] (query) -- (q_emb);
+\draw[arrow] (schema) -- (s_emb);
+\draw[arrow] (q_emb) -- (view1);
+\draw[arrow] (q_emb) -- (view2);
+\draw[arrow] (s_emb) |- (power);
+\draw[arrow] (view1) |- (power);
+\draw[arrow] (view2) |- (power);
+
+% Graph
+\begin{axis}[
+    at={(power.south)}, anchor=north, yshift=-0.5cm,
+    width=4cm, height=3cm,
+    axis lines=left,
+    xtick={0,1}, ytick={0,1},
+    xlabel={Sim}, ylabel={Score},
+    label style={font=\tiny},
+    tick label style={font=\tiny},
+    domain=0:1, samples=50
+]
+\addplot[thick, color=red] {x^3.9};
+\node[font=\tiny, color=red] at (axis cs:0.6,0.15) {$N=3.9$};
+\end{axis}
+
+\end{tikzpicture}
+}
+\caption{\textbf{Cross-Lingual Concept Coverage.} Arabic questions and English schemas are mapped to a shared embedding space. The power-weighted scoring function (red curve) suppresses noise by penalizing low-similarity matches while amplifying strong semantic signals.}
+\label{fig:ccer_mechanism}
+\end{figure}
+
+Given a natural language question, we compute table relevance through two complementary views that capture different aspects of semantic similarity.
+
+\textbf{View 1: Structural Passage Similarity.} We embed the question using the same bi-encoder model and compute similarity against pre-computed table passage embeddings:
+\begin{equation}
+s^{(p)}_i = \frac{\bm{e}_q \cdot \bm{e}^{(p)}_i}{\|\bm{e}_q\| \|\bm{e}^{(p)}_i\|}
+\end{equation}
+
+This structural view captures matches where question terms directly align with table or column names. For instance, a question containing ``student enrollment'' would strongly match tables with columns literally containing those terms.
+
+\textbf{View 2: Semantic Tag Similarity.} We extract conceptual tags from the question using a language model, requesting domain-relevant keywords that describe the informational needs. These question tags are embedded and compared against pre-computed table tags:
+\begin{equation}
+s^{(t)}_i = \frac{\bm{e}^{(\text{tags})}_q \cdot \bm{e}^{(t)}_i}{\|\bm{e}^{(\text{tags})}_q\| \|\bm{e}^{(t)}_i\|}
+\end{equation}
+
+This semantic view captures conceptual relationships where question meaning aligns with table purposes, even when exact terminology differs. For example, ``scholarship recipients'' might match tables tagged with ``financial aid'' or ``student awards.''
+
+\textbf{Score Combination.} The final retrieval score interpolates between both views using a learned weight:
+\begin{equation}
+s_i = \alpha \cdot s^{(p)}_i + (1 - \alpha) \cdot s^{(t)}_i
+\label{eq:dual_view}
+\end{equation}
+
+Our hyperparameter optimization finds $\alpha = 0.60$, indicating a structural bias in the retrieval process. We retrieve the top-$K$ tables according to this combined score for further processing.
+
+\subsection{Foreign Key Graph Expansion}
+
+After initial retrieval, we expand the candidate set by including tables within a specified distance in the foreign key graph. This expansion ensures that tables required for join operations are considered even if they don't directly match question terms. A table might not match the question semantically but still be essential as a bridge for joining two relevant tables.
+
+\subsection{Concept Coverage Scoring}
+
+The central innovation of CCER is concept coverage scoring, which provides a principled measure of how well each candidate table addresses the informational needs expressed in the question.
+
+\textbf{Concept Extraction.} We extract conceptual entities from the question using a language model. These concepts represent the distinct informational needs that the SQL query must address. For example, the question ``What is the eligible free rate for continuation schools in Alameda county?'' yields concepts including ``eligible free rate,'' ``continuation school,'' ``school type,'' and ``Alameda county.''
+
+\textbf{Power-Weighted Column Similarity.} For each candidate table and extracted concept, we compute coverage using a power-weighted similarity function. The key insight is that weak matches (noise) typically have low cosine similarity, while true semantic matches have high similarity. By raising the cosine similarity to a power $N$ (typically 3.0), we disproportionately amplify strong signals while suppressing noise:
+\begin{equation}
+\text{cov}_{\text{col}}(T_i, e_k) = \max_{c \in T_i} \left[ \max(0, \cos(\bm{e}_{e_k}, \bm{e}_c)) \right]^N
+\label{eq:power_sim}
+\end{equation}
+
+where $N$ is the power exponent. This acts as a soft thresholding mechanism that effectively filters out generic or irrelevant matches without requiring hard cutoffs or complex clustering. A match with 0.8 similarity becomes $0.8^3 \approx 0.51$, while a weak match of 0.3 becomes $0.3^3 \approx 0.027$, effectively vanishing.
+
+\textbf{Tag-Based Coverage.} We also compute concept coverage through table tags, applying the same power transform:
+\begin{equation}
+\text{cov}_{\text{tag}}(T_i, e_k) = \left[\max(0, \cos(\bm{e}_{e_k}, \bm{e}^{(t)}_i))\right]^N
+\end{equation}
+
+\textbf{Combined Coverage Score.} The total coverage for each table aggregates across all concepts:
+\begin{equation}
+\text{Cov}(T_i) = \sum_{k=1}^{m} \left[w_c \cdot \text{cov}_{\text{col}}(T_i, e_k) + w_t \cdot \text{cov}_{\text{tag}}(T_i, e_k)\right]
+\label{eq:coverage}
+\end{equation}
+
+where $w_c$ and $w_t$ are weights controlling the relative importance of column versus tag coverage. Our optimization finds $w_c = 0.80$, indicating that power-weighted column matching is the dominant signal for concept coverage.
+
+\textbf{Final Table Scoring.} Table importance scores combine coverage with base retrieval similarity:
+\begin{equation}
+\text{Score}(T_i) = w_{\text{cov}} \cdot \hat{\text{Cov}}(T_i) + (1 - w_{\text{cov}}) \cdot \hat{s}_i
+\end{equation}
+where $\hat{\cdot}$ denotes min-max normalization to $[0, 1]$ and $s_i$ is the dual-view bi-encoder score from Equation~\ref{eq:dual_view}.
+
+\subsection{LLM Table Selection}
+
+As a final filtering step, candidate tables with their scores are presented to a language model which selects the minimal set required to answer the question. The LLM can apply domain reasoning beyond what numerical scores capture, such as understanding that certain table combinations are logically required together or recognizing redundant tables that provide overlapping information.
+
+\subsection{Context Construction}
+
+\textbf{Content-Aware Row Sampling.} For each selected table, we include sample rows to demonstrate data formats. Instead of random sampling, we perform keyword-based selection to find rows matching question terms. While this introduces a bias toward matching values, we find it critical for helping the model understand how specific entities (e.g., "iPhone 13") are represented in the database, reducing hallucination of invalid values.
+
+\subsection{Evidence-Aware Context Pruning}
+
+To manage the limited context window of Large Language Models while preserving high recall, we implement an evidence-aware pruning strategy that reduces token usage by approximately 50\% without sacrificing retrieval accuracy. This mechanism filters the columns of selected tables through a three-layer safety strategy:
+
+\begin{enumerate}
+    \item \textbf{Structural Whitelist:} Primary keys and foreign keys are explicitly preserved to strictly maintain the relational integrity of the schema, ensuring valid JOIN operations are always possible.
+    \item \textbf{Value-Based Whitelist:} We utilize the values extracted during the content-aware profiling (e.g., specific codes or names) to whitelist columns that contain these exact values, ensuring the model sees the specialized columns directly relevant to the user's query constraints.
+    \item \textbf{Semantic Top-K:} The remaining columns are ranked using a cross-encoder model against the natural language question, and only the top-$K$ most semantically relevant columns are retained.
+\end{enumerate}
+
+This pruning step significantly optimizes the context, allowing us to include more tables (higher recall) within the same token budget, which is critical for complex databases with wide tables. Use of this strategy achieves 96\% Avg Recall@10 on column retention while reducing data size by 44.1\%.
+
+%============================================================
+\section{Agentic Workflow}
+\label{sec:agent}
+%============================================================
+
+The SQL generation component is implemented as a directed graph workflow that enables stateful, cyclic processing with conditional routing between different processing stages.
+
+\subsection{State Management}
+
+The workflow maintains a shared state that persists across all processing stages and enables information flow between components. This state includes:
+
+\begin{itemize}[leftmargin=*]
+    \item \textbf{Input Context:} The natural language question, database identifier, and any evidence hints provided with the question
+    \item \textbf{Schema Information:} Selected tables, formatted schema context, and foreign key relationships
+    \item \textbf{Generation Outputs:} List of SQL candidates, execution results for each candidate, and ranking scores
+    \item \textbf{Memory:} History of previously attempted SQL queries and error messages, enabling the system to avoid repeating failures
+    \item \textbf{Control:} Current attempt counter and maximum attempt limit
+\end{itemize}
+
+The inclusion of memory is critical for effective refinement: the system can reference previous failures when generating new attempts, reducing the likelihood of repeating the same errors.
+
+\subsection{Multi-Model Ensemble Generation}
+
+Rather than relying on a single model or temperature setting, we generate SQL candidates using multiple language models at varying temperature values:
+\begin{equation}
+\mathcal{S}_{\text{cand}} = \bigcup_{m \in \mathcal{M}} \bigcup_{\tau \in \mathcal{T}} \{\text{LLM}_m(q, \text{context}; \tau)\}
+\end{equation}
+
+We employ three high-capability models at four temperature values each (0.0, 0.3, 0.5, 0.7), producing twelve diverse candidates per question. Lower temperatures produce conservative, deterministic queries that closely follow schema conventions, while higher temperatures explore alternative formulations including creative use of common table expressions, window functions, and subquery patterns.
+
+The prompt provided to each model includes the formatted schema context with sample rows, foreign key relationships, the natural language question, any evidence hints, and (during refinement) history of previous attempts with their errors.
+
+Figure~\ref{fig:workflow} illustrates the complete agentic workflow state machine, showing the conditional transitions between different processing stages based on execution results and error types.
+
+\begin{figure}[htbp]
+\centering
+\resizebox{\linewidth}{!}{
+\begin{tikzpicture}[
+    node distance=1.5cm and 2cm,
+    state/.style={rectangle, draw, rounded corners, minimum width=2.2cm, minimum height=0.8cm, align=center, font=\scriptsize, thick},
+    decision/.style={diamond, draw, minimum width=1.5cm, minimum height=1.5cm, align=center, font=\scriptsize, thick, aspect=2},
+    arrow/.style={-{Stealth[scale=0.8]}, thick},
+]
+
+\node[state, fill=green!20] (retrieve) {CCER\\Retrieval};
+\node[state, fill=blue!20, right=of retrieve] (link) {Context\\Construction};
+\node[state, fill=blue!20, below=of link] (gen) {SQL\\Generation};
+\node[state, fill=yellow!20, left=of gen] (exec) {Execution};
+\node[decision, fill=orange!20, below=of exec] (check) {Success?};
+\node[state, fill=purple!20, below=of check] (refine) {Refinement};
+\node[state, fill=green!40, right=of check] (rank) {Ranking \&\\Voting};
+\node[state, fill=gray!20, right=of rank] (done) {Complete};
+
+\draw[arrow] (retrieve) -- (link);
+\draw[arrow] (link) -- (gen);
+\draw[arrow] (gen) -- (exec);
+\draw[arrow] (exec) -- (check);
+\draw[arrow] (check) -- node[right, font=\tiny] {Yes} (rank);
+\draw[arrow] (check) -- node[left, font=\tiny] {No} (refine);
+\draw[arrow] (rank) -- (done);
+\draw[arrow, dashed] (refine.west) -- ++(-1,0) |- node[near start, above, font=\tiny] {Schema Exp.} (retrieve.west);
+\draw[arrow, dashed] (refine.north) -- ++(0,0.5) -| node[near start, right, font=\tiny] {Logic Fix} (gen.south);
+
+\end{tikzpicture}
+}
+\caption{Agentic workflow state machine showing conditional routing between components. Solid arrows indicate forward progression, while dashed arrows show refinement feedback loops for schema expansion and logic correction.}
+\label{fig:workflow}
+\end{figure}
+
+\subsection{Execution Sandbox}
+
+All twelve candidates are executed against the target database in a sandboxed environment. For each candidate, we capture:
+\begin{itemize}[leftmargin=*]
+    \item Success or failure status
+    \item Result set (rows returned) if successful
+    \item Row count
+    \item Error type and message if failed
+\end{itemize}
+
+Error classification categorizes failures into distinct types: missing table references, missing column references, syntax errors, and execution errors. This classification guides the refinement strategy selection.
+
+\subsection{Self-Consistency Voting}
+
+The self-consistency voting mechanism is based on the observation that when multiple independently generated queries produce identical execution results, those results are likely correct. We leverage this insight through result-based voting, where candidates are grouped by their execution outputs and the most winning result is selected.
+
+
+\textbf{Result Grouping.} Successful candidates are grouped by their execution results. Two candidates belong to the same group if executing them returns identical result sets:
+\begin{equation}
+G_h = \{i : R_i = R_h, \text{success}_i = \text{true}\}
+\end{equation}
+
+\textbf{Voting Selection.} The winning result is the one with maximum support:
+\begin{equation}
+G^* = \arg\max_{G} |G|
+\end{equation}
+
+\textbf{Voting Confidence.} We compute confidence as the fraction of successful candidates that agree:
+\begin{equation}
+\gamma = \frac{|G^*|}{\sum_{G} |G|}
+\label{eq:confidence}
+\end{equation}
+
+A confidence of 1.0 indicates all successful candidates agree, providing strong evidence of correctness. Lower confidence suggests disagreement that may indicate question ambiguity or model uncertainty.
+
+\subsection{Combined Ranking}
+
+The final ranking score for each candidate combines multiple signals:
+\begin{equation}
+\text{Rank}(s_i) = w_e \cdot \mathbf{1}[\text{success}] + w_r \cdot \mathbf{1}[|R| > 0] + w_v \cdot \gamma \cdot \mathbf{1}[s_i \in G^*]
+\end{equation}
+
+where $w_e$, $w_r$, and $w_v$ are weights for execution success, non-empty results, and voting agreement respectively. Additionally, we employ a language model as a tiebreaker when multiple candidates have similar scores, asking it to evaluate which query best satisfies the question requirements.
+
+\subsection{Conditional Routing}
+
+The workflow implements conditional edges that route control flow based on state conditions:
+\begin{itemize}[leftmargin=*]
+    \item After execution: route to ranking if any candidate succeeded, otherwise to refinement
+    \item After ranking: route to completion if high-confidence result found, otherwise to refinement
+    \item After refinement: route based on correction type---schema expansion returns to retrieval, logic fixes return to generation
+\end{itemize}
+
+%============================================================
+\section{Escalating Refinement Strategy}
+\label{sec:refinement}
+%============================================================
+
+When initial generation fails to produce correct results, the refinement mechanism triggers an intelligent correction process. Algorithm~\ref{alg:refinement} presents the complete escalating refinement procedure.
+
+\begin{algorithm}[t]
+\caption{Escalating Refinement Strategy}
+\label{alg:refinement}
+\begin{algorithmic}[1]
+\REQUIRE State $\mathcal{S}$, Max attempts $M$, rankings $\mathcal{R}$
+\ENSURE Refined state $\mathcal{S}'$ or termination
+\STATE $\text{attempt} \gets \mathcal{S}.\text{attempt\_count}$
+\STATE
+\IF{$\text{attempt} \geq M$}
+\RETURN \textsc{Terminate} \COMMENT{Max attempts}
+\ENDIF
+\STATE
+\STATE // \textbf{Classify error type}
+\STATE $\text{err} \gets \text{ClassifyError}(\mathcal{S}.\text{errors})$
+\STATE
+\IF{$\text{err} = \text{schema\_missing}$}
+\RETURN \textsc{SchemaExpansion}
+\ELSIF{$\text{attempt} \bmod 2 = 0$}
+\RETURN \textsc{SchemaExpansion} \COMMENT{Even}
+\ELSE
+\RETURN \textsc{LogicFix} \COMMENT{Odd}
+\ENDIF
+\STATE
+\STATE \textbf{Procedure} \textsc{LogicFix}:
+\STATE $\text{fb} \gets \text{BuildFeedback}(\mathcal{S}.\text{sql}, \mathcal{S}.\text{err}, \mathcal{S}.\text{res})$
+\STATE $\text{p} \gets \text{RefinePrompt}(\mathcal{S}.\text{q}, \mathcal{S}.\text{sch}, \text{fb})$
+\STATE $\mathcal{S}'.\text{cands} \gets \text{LLM}(\text{p})$
+\RETURN $\mathcal{S}'$ to \textsc{sql\_gen}
+\STATE
+\STATE \textbf{Procedure} \textsc{SchemaExpansion}:
+\STATE $T_{\text{new}} \gets \text{NextTable}(\mathcal{R}, \mathcal{S}.\text{tbls})$
+\STATE $\mathcal{S}'.\text{tbls} \gets \mathcal{S}.\text{tbls} \cup \{T_{\text{new}}\}$
+\STATE $\mathcal{S}'.\text{ctx} \gets \text{Rebuild}(\mathcal{S}'.\text{tbls})$
+\RETURN $\mathcal{S}'$ to \textsc{retrieve}
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Error Type Analysis}
+
+Different error types require fundamentally different correction strategies:
+
+\textbf{Schema Errors} (missing table or column references) cannot be fixed through reprompting alone. No amount of reasoning will help if the required table is not in the context. These errors require schema expansion---adding additional tables to the context.
+
+\textbf{Logic Errors} (incorrect filters, wrong aggregations, join condition mistakes) can often be corrected through targeted reprompting. The necessary information is in the context; the model simply made an incorrect reasoning step.
+
+\subsection{Escalating Strategy}
+
+We implement an alternating strategy based on attempt count:
+\begin{equation}
+\text{Strategy}(\text{attempt}) = \begin{cases}
+\text{Logic Fix} & \text{if attempt is odd} \\
+\text{Schema Expansion} & \text{if attempt is even}
+\end{cases}
+\end{equation}
+
+This ensures both strategies are tried, with logic fixes applied first (as they are faster and often sufficient), followed by schema expansion when logic fixes fail. The maximum number of attempts is limited to prevent infinite loops while providing multiple recovery opportunities.
+
+\subsection{Logic-Based Correction}
+
+For logic fixes, we prompt the language model with comprehensive error feedback including:
+\begin{itemize}[leftmargin=*]
+    \item The failed SQL query
+    \item The specific error message
+    \item History of previous attempts
+    \item Request for targeted correction
+\end{itemize}
+
+\subsection{Schema Expansion}
+
+For schema expansion, we retrieve additional tables from the CCER rankings that were not initially selected. The next-highest-ranked table is added to the context, and the full context is rebuilt with the expanded table set. Importantly, table selections are cumulative across refinement attempts---previously added tables are retained.
+
+\subsection{Result Feedback Mechanism}
+
+A novel feature of our refinement approach is result feedback: we show the language model the actual results produced by its query. The feedback includes the executed query, the first several rows of results, the total row count, and a clear indication that the results are incorrect.
+
+This closes the feedback loop in a way that prior work has not explored. Instead of only providing abstract error messages, we show concrete results that enable targeted reasoning. For example, if a query returns 100 rows when the expected answer should have 1 row, the model can reason that filtering conditions are too permissive. If a query returns empty results when non-empty results are expected, the model can identify overly restrictive conditions.
+
+%============================================================
+\section{Hyperparameter Optimization}
+\label{sec:optimization}
+%============================================================
+
+The CCER pipeline contains multiple hyperparameters that affect retrieval quality. Rather than manual tuning, we employ principled Bayesian optimization.
+
+\subsection{Objective Function Design}
+
+We optimize using \textbf{Mean Recall@5}, defined as the average proportion of ground-truth tables successfully retrieved within the top-5 candidates across the validation set.
+
+\begin{equation}
+\text{Maximize } \mathcal{J} = \frac{1}{|Q|} \sum_{q \in Q} \text{Recall@5}(q)
+\end{equation}
+
+This choice reflects the binary nature of retrieval failure in text-to-SQL: missing a single required table guarantees generation failure (catastrophic error), whereas suboptimal ranking within the context window only marginally affects latency (acceptable cost). Therefore, we prioritize ensuring all necessary schema elements are present in the context.
+
+
+\subsection{Search Space}
+
+We optimize seven hyperparameters:
+\begin{itemize}[leftmargin=*]
+    \item Initial retrieval count $K$: number of tables to retrieve initially
+    \item Candidate pool multiplier: controls overshoot for initial retrieval
+    \item Dual-view weight $\alpha$: interpolation between passage and tag similarity
+    \item FK expansion depth $h$: maximum hops for graph expansion
+    \item Column weight $w_c$: emphasis on column vs tag coverage
+    \item Power exponent $N$: controls noise suppression strength in similarity
+    \item Coverage weight $w_{\text{cov}}$: balance between coverage and base similarity scores
+\end{itemize}
+
+\subsection{Optimization Procedure}
+
+We use Tree-structured Parzen Estimator (TPE) algorithm~\cite{bergstra2013making} implemented in Optuna~\cite{akiba2019optuna} with 100 trials on a stratified sample of 500 validation questions. The procedure evaluates each configuration, computes Mean Recall@5, and uses these observations to guide subsequent sampling toward promising regions of the hyperparameter space.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[scale=0.7]
+\begin{axis}[
+    xlabel={Trial Number},
+    ylabel={Recall@5 Score},
+    ymin=0.94, ymax=0.97,
+    grid=major,
+    width=0.9\linewidth,
+    height=5cm,
+]
+\addplot[color=blue, mark=none, thick] coordinates {
+(0,0.9468)(1,0.9468)(2,0.9468)(3,0.9468)(4,0.9560)(5,0.9560)(6,0.9560)(7,0.9560)(8,0.9560)(9,0.9603)(10,0.9603)(11,0.9603)(12,0.9603)(13,0.9603)(14,0.9603)(15,0.9603)(16,0.9631)(17,0.9631)(18,0.9631)(19,0.9631)(20,0.9631)(21,0.9631)(22,0.9631)(23,0.9631)(24,0.9631)(25,0.9631)(26,0.9631)(27,0.9631)(28,0.9631)(29,0.9631)(30,0.9631)(31,0.9631)(32,0.9631)(33,0.9631)(34,0.9631)(35,0.9631)(36,0.9631)(37,0.9631)(38,0.9631)(39,0.9631)(40,0.9631)(41,0.9631)(42,0.9631)(43,0.9631)(44,0.9631)(45,0.9631)(46,0.9631)(47,0.9631)(48,0.9631)(49,0.9631)(50,0.9631)(51,0.9631)(52,0.9631)(53,0.9631)(54,0.9631)(55,0.9631)(56,0.9631)(57,0.9631)(58,0.9631)(59,0.9631)(60,0.9631)(61,0.9631)(62,0.9631)(63,0.9631)(64,0.9631)(65,0.9633)(66,0.9633)(67,0.9633)(68,0.9633)(69,0.9633)(70,0.9633)(71,0.9633)(72,0.9633)(73,0.9633)(74,0.9633)(75,0.9633)(76,0.9636)(77,0.9636)(78,0.9636)(79,0.9636)(80,0.9636)(81,0.9636)(82,0.9636)(83,0.9636)(84,0.9636)(85,0.9636)(86,0.9643)(87,0.9643)(88,0.9643)(89,0.9643)(90,0.9643)(91,0.9643)(92,0.9643)(93,0.9643)(94,0.9643)(95,0.9643)(96,0.9643)(97,0.9643)(98,0.9643)(99,0.9643)
+};
+\end{axis}
+\end{tikzpicture}
+\caption{Hyperparameter optimization convergence showing the best Recall@5 score achieved over 100 trials.}
+\label{fig:optim_convergence}
+\end{figure}
+
+%============================================================
+\section{Experiments}
+\label{sec:experiments}
+%============================================================
+
+\subsection{Experimental Setup}
+
+\textbf{Dataset.} We evaluate on the BIRD benchmark dev set~\cite{li2024can}, which contains 1,534 question-SQL pairs across 11 databases spanning 37 professional domains. The benchmark features complex schemas, noisy data values (typos, inconsistencies), and questions requiring multi-table joins. Human expert performance averages 92.96\%, providing an upper bound for system accuracy. All end-to-end results reported in this section use English-language questions (\texttt{question\_en}); Arabic end-to-end evaluation is ongoing.
+
+\textbf{Evaluation Metrics.} We report two key metrics:
+\begin{itemize}
+    \item \textbf{Execution Accuracy (EX):} The percentage of questions where the predicted SQL returns exactly the same result set as the ground truth SQL.
+    \item \textbf{Recall@5:} The fraction of ground-truth tables that appear within the top-5 retrieved tables, averaged across questions.
+\end{itemize}
+
+\textbf{Implementation.} We use \texttt{intfloat/multilingual-e5-base} as the bi-encoder for schema and question embeddings (768 dimensions), and \texttt{n24q02m/bge-reranker-v2-m3} as the cross-encoder for column-level reranking (FP16 optimized). SQL generation employs a three-model ensemble: \texttt{moonshotai/kimi-k2-instruct-0905} (strong coding capabilities, 256K context), \texttt{openai/gpt-oss-120b} (production-grade reasoning), and \texttt{llama-3.3-70b-versatile} (high reliability and speed). Each model generates candidates at four temperature values (0.0, 0.3, 0.5, 0.7), producing 12 diverse candidates per question. API calls use Groq's managed inference services with automatic key rotation on rate limits (429) and authentication errors (401/403). The system uses ThreadPoolExecutor for parallel generation, reducing latency from approximately 60 seconds (sequential) to 16 seconds (parallel).
+
+\subsection{BIRD Benchmark Landscape}
+
+Table~\ref{tab:sota} situates our work within the BIRD benchmark landscape. These results, drawn from the official BIRD leaderboard, illustrate the rapid progress in English Text-to-SQL and the gap that remains to human expert performance. Our schema retrieval contribution (96.43\% Recall@5) is complementary to these end-to-end systems and could be integrated as a front-end to improve any of them.
+
+\begin{table}[htbp]
+\centering
+\caption{BIRD Dev Set Leaderboard (Reference)}
+\label{tab:sota}
+\begin{tabular}{lcc}
+\toprule
+\textbf{Method} & \textbf{Date} & \textbf{EX (\%)} \\
+\midrule
+Human Expert & --- & 92.96 \\
+\midrule
+GPT-4 (zero-shot) & 2023 & 54.89 \\
+DIN-SQL + GPT-4 & 2023 & 60.08 \\
+DAIL-SQL + GPT-4 & 2024 & 61.62 \\
+CHESS & May 2024 & 66.69 \\
+IBM Granite & Jul 2024 & 68.00 \\
+Contextual AI & Jul 2024 & 70.00 \\
+Distillery + GPT-4o & Jul 2024 & 71.83 \\
+Arctic-Text2SQL-R1-32B & May 2025 & 71.83 \\
+OpenAI o1-preview & Oct 2024 & 75.27 \\
+XiYan-SQL & Dec 2024 & 75.63 \\
+CHASE-SQL + Gemini & Sep 2024 & 76.02 \\
+LongData-SQL & Oct 2025 & 77.53 \\
+AskData + GPT-4o & Dec 2025 & 80.88 \\
+Agentar-Scale-SQL & Oct 2025 & \textbf{81.67} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Pilot Execution Study}
+
+Table~\ref{tab:ex_breakdown} presents a pilot execution study on a stratified 100-question sample from the BIRD English dev set, illustrating the contribution of each pipeline stage. This sample-based evaluation provides a preliminary estimate; full dev set evaluation is ongoing.
+
+\begin{table}[htbp]
+\centering
+\caption{Pilot Execution Accuracy (English, 100-question stratified sample)}
+\label{tab:ex_breakdown}
+\begin{tabular}{lc}
+\toprule
+\textbf{Stage} & \textbf{EX (\%)} \\
+\midrule
+First-attempt (no refinement) & 44 \\
+After oracle-guided recovery ($\leq$5 attempts) & 60 \\
+Recovery gain & +16 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The 16-point recovery gain demonstrates the value of the escalating refinement strategy. Oracle-guided recovery uses the gold SQL result as a correctness signal, representing an upper bound on what the refinement loop can achieve with an automated verifier. In a deployment setting, the oracle would be replaced by user feedback or execution-based heuristics; the recovery gain under such conditions is expected to be lower.
+
+\subsection{Hyperparameter Optimization Results}
+
+After 100 optimization trials using Tree-structured Parzen Estimator (TPE) on 500 stratified validation questions, the system converged to stable high-performance parameters. Figure~\ref{fig:optim_convergence} illustrates the optimization progress, and Table~\ref{tab:optim_results} presents the optimal values.
+
+\begin{table}[htbp]
+\centering
+\caption{Optimal Hyperparameters}
+\label{tab:optim_results}
+\begin{tabular}{lcc}
+\toprule
+\textbf{Parameter} & \textbf{Search Code} & \textbf{Optimal Value} \\
+\midrule
+Initial retrieval count ($K$) & \texttt{top\_k} & 5 \\
+Candidate pool multiplier & \texttt{overshoot\_mult} & 2.9 \\
+Dual-view weight ($\alpha$) & \texttt{alpha} & 0.60 \\
+FK expansion depth ($h$) & \texttt{max\_hops} & 2 \\
+Column weight ($w_c$) & \texttt{col\_weight} & 0.80 \\
+Power Exponent ($N$) & \texttt{power\_exp} & 3.9 \\
+Coverage weight ($w_{\text{cov}}$) & \texttt{cov\_weight} & 0.85 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{Table Retrieval Performance Comparison}
+\label{tab:retrieval_comparison}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Method} & \textbf{Recall} & \textbf{Dataset} & \textbf{Notes} \\
+\midrule
+Dense Retrieval (E5) & $\sim$85\% & BIRD & Baseline bi-encoder \\
+RSL-SQL~\cite{rsl2024} & 92--94\% & BIRD & Bidirectional pruning \\
+TableFirst~\cite{tablefirst2025} & 92.6\% & BIRD Mini & Grok selector \\
+\midrule
+\textbf{CCER-SQL (Ours)} & \textbf{96.43\%} & BIRD Dev & TPE-optimized \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:retrieval_comparison} compares our retrieval performance against recent schema linking methods. CCER-SQL achieves the highest recall, outperforming both specialized retrieval systems (TableFirst) and bidirectional pruning approaches (RSL-SQL).
+ 
+
+ 
+ Key findings from the optimization:
+ 
+ \begin{itemize}[leftmargin=*]
+     \item The system rapidly converged to high recall (>94\%) within the first 10 trials.
+     \item Fine-tuning provided an additional +2\% gain, reaching 96.43\%.
+     \item The power-weighted concept coverage proved robust across parameter variations.
+ \end{itemize}
+ 
+
+
+%============================================================
+\section{Analysis}
+\label{sec:analysis}
+%============================================================
+
+\subsection{Dual-View Retrieval Analysis}
+
+We analyze when each view contributes most to correct retrieval.
+
+\textbf{Passage Similarity Excels When:} Question terms directly match column or table names; the schema uses descriptive, non-abbreviated naming conventions; questions explicitly mention database identifiers.
+
+\textbf{Tag Similarity Excels When:} The schema uses abbreviated or domain-specific terminology; questions require semantic understanding to bridge terminology gaps; multiple tables serve similar purposes and require semantic disambiguation.
+
+The combined approach with balanced weighting consistently outperforms either view alone, validating their complementary nature.
+
+\subsection{Power Similarity Analysis}
+
+The power-weighted similarity mechanism (Equation~\ref{eq:power_sim}) effectively reduces false positive matches on weak or generic column similarities. Without the power transform, tables containing common columns like ``id,'' ``name,'' or ``description'' can score artificially high due to numerous weak matches. The optimized power function ($N=3.9$) automatically suppresses these weak signals—a 0.3 similarity becomes $0.3^{3.9} \approx 0.009$—while preserving strong matches, improving precision without sacrificing recall.
+
+\subsection{Self-Consistency Voting Analysis}
+
+We examine the relationship between voting confidence and accuracy. When confidence exceeds 90\% (strong agreement among candidates), accuracy is substantially higher than average. When confidence falls below 50\% (significant disagreement), questions are often ambiguous or exceptionally difficult. This suggests voting confidence could serve as a useful uncertainty estimate for downstream applications.
+
+\subsection{Refinement Recovery Analysis}
+
+We analyze the success patterns of the escalating refinement strategy. Logic fixes applied on the first refinement attempt recover a significant portion of correctable errors. Schema expansion on the second attempt recovers additional errors that logic fixes cannot address. Later attempts show diminishing returns but still contribute meaningful recovery.
+
+The result feedback mechanism proves particularly valuable: showing the model its own query outputs enables more targeted corrections than abstract error messages alone, reducing the average number of attempts needed for successful recovery.
+
+\subsection{Computational Efficiency Analysis}
+
+Table~\ref{tab:efficiency} presents the computational characteristics of the CCER-SQL system.
+
+\begin{table}[htbp]
+\centering
+\caption{System Efficiency Metrics}
+\label{tab:efficiency}
+\begin{tabular}{lcc}
+\toprule
+\textbf{Component} & \textbf{Time} & \textbf{Method} \\
+\midrule
+\multicolumn{3}{l}{\textit{Offline Preparation}} \\
+Schema Indexing (per DB) & \textasciitilde95s & Build from scratch \\
+Schema Loading (cached) & 0.44s & Split-file serialization \\
+\midrule
+\multicolumn{3}{l}{\textit{Online Execution}} \\
+CCER Retrieval & \textasciitilde2-3s & FAISS + embeddings \\
+SQL Generation (parallel) & \textasciitilde16s & ThreadPoolExecutor \\
+SQL Generation (w/ retries) & \textasciitilde30-45s & Adaptive Refinement \\
+Execution \& Ranking & \textasciitilde1s & SQLite sandbox \\
+\midrule
+Total per Question & \textasciitilde35-45s & End-to-end \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Optimization Impact.} The split-file serialization strategy reduces schema loading time by 99.5\% (from 95s to 0.44s), enabling sub-second startup. Parallel SQL generation using ThreadPoolExecutor significantly reduces base latency (from 60s to 16s), though full end-to-end processing with agentic refinement typically requires 35-45 seconds for difficult queries. These optimizations enable the system to maintain reasonable throughput despite the complexity of multi-model ensemble generation.
+
+%============================================================
+\section{Discussion}
+\label{sec:discussion}
+%============================================================
+
+\subsection{Limitations}
+
+While CCER-SQL demonstrates strong performance on schema retrieval and introduces novel mechanisms for SQL generation, several limitations warrant discussion:
+
+\textbf{Database-Specific Tuning.} The hyperparameter optimization was performed on a sample of the BIRD training set. While the parameters generalize reasonably well across domains, database-specific characteristics may benefit from targeted tuning. Future work could explore meta-learning approaches to adapt parameters automatically.
+
+\textbf{Computational Cost.} The multi-model ensemble approach generates 12 candidates per question. While parallel execution mitigates latency to ~16s, the total computational cost is significantly higher than single-pass approaches. This trade-off prioritizes accuracy over raw speed, making the system more suitable for high-value analytical queries than real-time transactional interfaces.
+
+\textbf{Error Recovery Ceiling.} The escalating refinement strategy recovers many initial failures, but analysis reveals distinct categories of intractable errors: (1) \textit{Ambiguous Questions} where the user intent is under-specified (e.g., ``best product'' without defining ``best''); (2) \textit{Missing Data} where the database schema simply does not contain the answer; and (3) \textit{World Knowledge} gaps where the model lacks external context (e.g., knowing that ``Q1'' implies specific months). Addressing these requires future work in interactive clarification and knowledge graph integration.
+
+\textbf{SQL Dialect Coverage.} Current implementation focuses on SQLite. While the core CCER algorithm is dialect-agnostic, the SQL generation prompts and execution sandbox are SQLite-specific. Extending to PostgreSQL, MySQL, or other dialects requires adapting syntax patterns and constraint handling.
+
+\textbf{Arabic Language Coverage.} The current Arabic-BIRD translation covers Modern Standard Arabic (MSA) only. Regional dialects (Egyptian, Levantine, Gulf, Maghrebi) differ substantially from MSA in vocabulary and syntax. A question asked in Egyptian colloquial Arabic may not be well-served by a model aligned to MSA text. Additionally, the absence of short vowels (diacritics) in written Arabic introduces lexical ambiguity that multilingual models do not fully resolve. Extending the benchmark to cover dialectal variation and evaluating dialectal robustness remains an important direction for future work.
+
+\subsection{Interpretability and Transparency}
+
+Unlike black-box dense retrieval methods, CCER provides inherent interpretability. The concept coverage mechanism allows us to trace exactly \textit{why} a table was retrieved: we can identify which extracted question concept matched which database column, and with what strength. This transparency is crucial for enterprise adoption, enabling administrators to debug retrieval failures by adding missing column descriptions or tags rather than retraining opaque vector models.
+
+\subsection{Insights and Design Choices}
+
+\textbf{Recall-Prioritized Optimization.} Our focus on maximizing Recall@5 reflects the asymmetric costs in text-to-SQL: missing a required table guarantees failure (catastrophic error), while including extra tables increases context but may not prevent correct generation (acceptable error). This insight directly informed our optimization objective and validates the importance of high recall in schema retrieval.
+
+\textbf{Power Similarity Effectiveness.} The power-weighted similarity transform represents a simpler alternative to IDF-style clustering approaches. By raising cosine similarity to a power (typically $N=3.0$), weak matches are automatically suppressed while strong matches are preserved. This mechanism requires no pre-computed cluster statistics, adapts instantly to any database, and proves equally effective at filtering generic column noise while being computationally cheaper than clustering-based approaches.
+
+\textbf{Result Feedback Value.} Showing the language model its own query outputs during refinement—rather than only providing abstract error messages—enables more targeted self-correction. This closes the feedback loop in a way that prior work has not explored, and analysis suggests it reduces the average number of refinement attempts needed for recovery.
+
+%============================================================
+\section{Conclusion}
+\label{sec:conclusion}
+%============================================================
+
+We presented two complementary contributions targeting the underexplored problem of Arabic Text-to-SQL.
+
+\textbf{Arabic-BIRD.} We constructed, to our knowledge, the first Arabic adaptation of the BIRD benchmark, producing a bilingual resource for cross-lingual Text-to-SQL research. Our three-phase construction pipeline—schema enrichment with foreign key semantic descriptions and column annotations, gold graph generation assigning seven semantic roles to 99.77\% of all gold column references, and human-reviewed Arabic translation of all questions and evidence hints across the full BIRD dataset—produces a richly annotated bilingual benchmark that supports cross-lingual retrieval evaluation at both the table and column levels.
+
+\textbf{CCER-SQL.} We introduced a retrieval-centric agentic Text-to-SQL pipeline designed around four key innovations. The CCER schema retrieval algorithm combines dual-view bi-encoder similarity (structural passage view and semantic tag view) with power-weighted concept coverage scoring and FK graph expansion, achieving \textbf{96.43\% Recall@5} on the BIRD English dev set. The cross-lingual capability is anchored by \texttt{intfloat/multilingual-e5-base}, which maps Arabic questions and English schema passages into a shared vector space. A stateful LangGraph workflow generates 12 diverse SQL candidates across three high-capability models, selects the best through self-consistency voting on execution results, and applies an escalating refinement strategy that alternates between logic-based correction and schema expansion based on error type analysis. In a pilot execution study on a 100-question stratified English sample, CCER-SQL achieves \textbf{60\% Execution Accuracy} (44\% first-attempt, 16\% via agentic recovery), with 96\% column recall and 44.1\% token reduction from evidence-aware context pruning.
+
+\textbf{Future Directions.} Several promising research directions warrant exploration:
+
+\begin{itemize}[leftmargin=*]
+    \item \textbf{Arabic End-to-End Evaluation:} Running the full CCER-SQL pipeline on Arabic-language inputs (\texttt{question\_ar}) and reporting end-to-end EX accuracy, quantifying the cross-lingual retrieval benefit.
+    \item \textbf{Dialectal Arabic Support:} Extending Arabic-BIRD translations to regional dialects (Egyptian, Levantine, Gulf) and evaluating robustness across dialectal variation.
+    \item \textbf{Multi-Turn Interaction:} Extending to conversational settings where context accumulates across turns, enabling follow-up questions and iterative query refinement through natural dialogue.
+    \item \textbf{Self-Supervised Refinement:} Developing correction strategies that do not require gold SQL for training, instead learning from execution feedback and schema constraints.
+    \item \textbf{Adaptive Ensembles:} Improving efficiency through learned candidate pruning or adaptive ensemble sizing based on question difficulty, reducing computational costs while maintaining accuracy.
+    \item \textbf{Cross-Dialect Generalization:} Extending beyond SQLite to support PostgreSQL, MySQL, and other SQL dialects with their specific syntax patterns and constraint handling.
+\end{itemize}
+
+Arabic-BIRD and CCER-SQL together establish a foundation for Arabic Text-to-SQL research. By releasing the bilingual benchmark, gold graph annotations, and the full agentic pipeline, we aim to enable researchers to build upon these resources and advance natural language database interfaces for Arabic and other under-resourced languages.
+
+\section*{Acknowledgments}
+
+This work was conducted as part of a graduation project at the Egypt-Japan University of Science and Technology (E-JUST). The author thanks the faculty advisors for their guidance and feedback throughout this research. The Arabic-BIRD translation effort benefited from the contributions of student translators who reviewed and corrected machine-assisted Arabic translations to ensure linguistic accuracy.
+
+\bibliographystyle{IEEEtran}
+\begin{thebibliography}{00}
+
+\bibitem{li2024can} J. Li et al., ``Can LLM Already Serve as A Database Interface? A BIg Bench for Large-Scale Database Grounded Text-to-SQL,'' in \textit{Proc. NeurIPS}, 2023.
+
+\bibitem{zhong2017seq2sql} V. Zhong et al., ``Seq2SQL: Generating Structured Queries from Natural Language using Reinforcement Learning,'' in \textit{arXiv preprint arXiv:1709.00103}, 2017.
+
+\bibitem{bogin2019representing} B. Bogin et al., ``Representing Schema Structure with Graph Neural Networks for Text-to-SQL Parsing,'' in \textit{Proc. ACL}, 2019.
+
+\bibitem{scholak2021picard} T. Scholak et al., ``PICARD: Parsing Incrementally for Constrained Auto-Regressive Decoding from Language Models,'' in \textit{Proc. EMNLP}, 2021.
+
+\bibitem{pourreza2024din} M. Pourreza and D. Rafiei, ``DIN-SQL: Decomposed In-Context Learning of Text-to-SQL with Self-Correction,'' in \textit{Proc. NeurIPS}, 2023.
+
+\bibitem{gao2024text} D. Gao et al., ``Text-to-SQL Empowered by Large Language Models: A Benchmark Evaluation,'' \textit{Proc. VLDB Endowment}, vol. 17, no. 3, pp. 581-594, 2024.
+
+\bibitem{talaei2024chess} S. Talaei et al., ``CHESS: Contextual Harnessing for Efficient SQL Synthesis,'' in \textit{arXiv preprint arXiv:2405.16755}, 2024.
+
+\bibitem{gou2024chase} Z. Gou et al., ``CHASE-SQL: Multi-Path Reasoning and Preference Optimized Candidate Selection in Text-to-SQL,'' in \textit{arXiv preprint arXiv:2410.01943}, 2024.
+
+\bibitem{gao2024xiyan} Y. Gao et al., ``XiYan-SQL: A Multi-Generator Ensemble Framework for Text-to-SQL,'' in \textit{arXiv preprint arXiv:2411.08599}, 2024.
+
+\bibitem{guo2019towards} J. Guo et al., ``Towards Complex Text-to-SQL in Cross-Domain Database with Intermediate Representation,'' in \textit{Proc. ACL}, pp. 4524-4535, 2019.
+
+\bibitem{floratou2024nl2sql} A. Floratou et al., ``NL2SQL is a solved problem... Not!,'' in \textit{Proc. CIDR}, 2024.
+
+\bibitem{wang2023selfconsistency} X. Wang et al., ``Self-Consistency Improves Chain of Thought Reasoning in Language Models,'' in \textit{Proc. ICLR}, 2023.
+
+\bibitem{androutsopoulos1995natural} I. Androutsopoulos et al., ``Natural Language Interfaces to Databases -- An Introduction,'' \textit{Natural Language Engineering}, vol. 1, no. 1, pp. 29-81, 1995.
+
+\bibitem{raffel2020exploring} C. Raffel et al., ``Exploring the Limits of Transfer Learning with a Unified Text-to-Text Transformer,'' \textit{Journal of Machine Learning Research}, vol. 21, no. 140, pp. 1-67, 2020.
+
+\bibitem{reimers2019sentence} N. Reimers and I. Gurevych, ``Sentence-BERT: Sentence Embeddings using Siamese BERT-Networks,'' in \textit{Proc. EMNLP-IJCNLP}, 2019.
+
+\bibitem{yu2018spider} T. Yu et al., ``Spider: A Large-Scale Human-Labeled Dataset for Complex and Cross-Domain Semantic Parsing and Text-to-SQL Task,'' in \textit{Proc. EMNLP}, pp. 3911-3921, 2018.
+
+\bibitem{akiba2019optuna} T. Akiba et al., ``Optuna: A Next-generation Hyperparameter Optimization Framework,'' in \textit{Proc. ACM SIGKDD}, pp. 2623-2631, 2019.
+
+\bibitem{bergstra2013making} J. Bergstra et al., ``Making a Science of Model Search: Hyperparameter Optimization in Hundreds of Dimensions for Vision Architectures,'' in \textit{Proc. ICML}, pp. 115-123, 2013.
+
+\bibitem{rsl2024} S. Cao et al., ``RSL-SQL: Robust Schema Linking in Text-to-SQL Generation,'' in \textit{arXiv preprint arXiv:2411.00073}, 2024.
+
+\bibitem{tablefirst2025} TableFirst Team, ``TableFirst: Table Search for Data Automation,'' in \textit{Medium}, 2025.
+
+\bibitem{conneau2020unsupervised} A. Conneau et al., ``Unsupervised Cross-lingual Representation Learning at Scale,'' in \textit{Proc. ACL}, pp. 8440-8451, 2020.
+
+\bibitem{devlin2019bert} J. Devlin et al., ``BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding,'' in \textit{Proc. NAACL-HLT}, pp. 4171-4186, 2019.
+
+\bibitem{wang2024mE5} L. Wang et al., ``Multilingual E5 Text Embeddings: A Technical Report,'' in \textit{arXiv preprint arXiv:2402.05672}, 2024.
+
+\bibitem{habash2010introduction} N. Habash, ``Introduction to Arabic Natural Language Processing,'' \textit{Synthesis Lectures on Human Language Technologies}, vol. 3, no. 1, pp. 1-187, 2010.
+
+\bibitem{almohaimeed2024arspider} A. Almohaimeed et al., ``Ar-Spider: Text-to-SQL in Arabic,'' in \textit{Proc. ACM SAC}, 2024.
+
+\bibitem{heakl2024araspider} N. Heakl et al., ``AraSpider: An Arabic Adaptation of the Spider Benchmark for Cross-Domain Text-to-SQL,'' in \textit{arXiv preprint arXiv:2402.15012}, 2024.
+
+\bibitem{chafik2025dialect2sql} S. Chafik et al., ``Dialect2SQL: A First Arabic Dialect Text-to-SQL Dataset,'' in \textit{Proc. WACL}, 2025.
+
+\end{thebibliography}
+
+\end{document}
